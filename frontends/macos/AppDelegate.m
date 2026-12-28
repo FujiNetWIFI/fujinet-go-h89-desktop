@@ -140,6 +140,7 @@ static NSString *str(const char *s)
     H89H19KeysWindow *_keys;
     H89DebuggerWindow *_debugger;
     H89SettingsWindow *_settings;
+    BOOL _terminating;
 
     NSWindow *_logWindow;
     NSTextView *_logView;
@@ -266,6 +267,7 @@ static NSString *str(const char *s)
 - (void)applicationWillTerminate:(NSNotification *)note
 {
     (void)note;
+    _terminating = YES;
     /* Close the windows while the session is alive: AppKit closes them again
      * after this returns, and their will-close handlers use it. */
     _window.delegate = nil;
@@ -699,7 +701,7 @@ static NSString *str(const char *s)
         __weak H89AppDelegate *weakSelf = self;
         _settings = [[H89SettingsWindow alloc] initWithSession:_session done:^(H89SettingsOutcome outcome) {
             H89AppDelegate *me = weakSelf;
-            if (!me) return;
+            if (!me || me->_terminating) return;
             if (outcome == H89SettingsRestart) [me restart:YES];
             else if (outcome == H89SettingsPowerCycle) [me restart:NO];
             [me applyView];

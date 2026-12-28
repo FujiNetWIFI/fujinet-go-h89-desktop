@@ -249,7 +249,9 @@ apply at once.
 
 <!-- only: macos -->
 
-On a Mac this window is called **Settings** (⌘,).
+On a Mac this window is called **Settings** (⌘,), and has a pane for each of
+Machine, Slots & Drives, Switches, CP/NET, Display & Sound and FujiNet. **OK**
+keeps the changes to the machine and **Cancel** drops them.
 
 <!-- end -->
 

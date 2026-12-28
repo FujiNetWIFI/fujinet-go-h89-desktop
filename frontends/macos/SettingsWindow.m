@@ -1,18 +1,22 @@
 /*
- * SettingsWindow -- the GNOME, KDE and Win32 Preferences' six pages on an
- * NSTabView. Rows are bound to fields of a local h89_config (or to settings
- * keys for the live view and sound options) through one table, so every
- * control is handled by the same few lines. The machine is checked as a
- * whole (h89_config_validate) on every change -- the line at the top says
- * whether it can be built, and OK is only enabled when it can -- and stored
- * on OK, with a power cycle if one is asked for.
+ * H89SettingsWindow -- see SettingsWindow.h.
+ *
+ * The machine, its slots, drives and switches, the CP/NET host and the card's
+ * delay are one h89_config, edited in a copy: the line under the panes says
+ * whether that machine can be built, OK stores it and offers the power cycle
+ * it needs, and Cancel or the close button drops it. The picture and the sound
+ * apply at once, OK or not; audio and FujiNet on or off restart the session
+ * when the window closes.
  *
  * Copyright (C) 2026 Thomas Cherryhomes
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #import "SettingsWindow.h"
+
 #import "help/HelpWindow.h"
+#import "settings/SettingsForm.h"
+#import "settings/SettingsPanes.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,878 +24,688 @@
 
 #include "h89config.h"
 #include "h89roms.h"
-#include "h89session.h"
 
 NSString *const H89ViewSettingsChangedNotification = @"H89ViewSettingsChanged";
 
-enum { K_COMBO, K_BIT, K_FLAG, K_NUMBER, K_SET_COMBO, K_SET_CHECK, K_MONITOR, K_BAUD, K_SW501 };
-enum { G_NONE, G_H17, G_H37, G_MMS316, G_MMS320, G_SW501, G_FUJI };
-enum { S_LIVE, S_VIEW, S_HOST };
+#define SW501_FIELDS 8          /* a switch has eight */
+#define FOOTER_W     550.0      /* the panes' width */
 
-#define NPAGES 6
-#define WIN_W 760.0
-#define WIN_H 680.0
+/* The panes, and what the environment and Help call them. */
+static NSString *const kPages[][2] = {
+    { @"Machine", @"machine" }, { @"Slots & Drives", @"slots" }, { @"Switches", @"switches" },
+    { @"CP/NET", @"cpnet" }, { @"Display & Sound", @"display" }, { @"FujiNet", @"fujinet" },
+};
+#define PAGES (sizeof kPages / sizeof kPages[0])
 
-static const char *const kPageKeys[NPAGES] = { "machine", "slots", "switches", "cpnet", "display", "fujinet" };
-static const char *const kPageNames[NPAGES] = { "Machine", "Slots & Drives", "Switches", "CP/NET",
-                                                "Display & Sound", "FujiNet" };
-
-static const int kSpeedups[] = { 0, 2, 3, 4, 6, 8, 10, 16, 20, 40 };
-static const char *const kSpeedupNames[] = { "None (2.048 MHz)", "2x", "3x", "4x", "6x", "8x", "10x", "16x", "20x",
-                                             "40x", NULL };
-static const int kPorts[] = { 0x78, 0x7c };
-static const char *const kPortNames[] = { "170Q (0x78, JP1A)", "174Q (0x7C, JP1B)", NULL };
-static const int kInts[] = { 0, 3, 4, 5 };
-static const char *const kIntNames[] = { "None", "INT 3 (JP2A)", "INT 4 (JP2B)", "INT 5 (JP2C)", NULL };
-
-static NSString *S(const char *s)
+static NSString *str(const char *text)
 {
-    NSString *r = s ? [NSString stringWithUTF8String:s] : nil;
-    return r ? r : @"";
+    return (text ? [NSString stringWithUTF8String:text] : nil) ?: @"";
 }
 
-/* Items straight into the menu: addItemWithTitle: on the button drops an
- * item whose title is already there, and some SW501 options share one. */
-static void add_item(NSPopUpButton *p, NSString *title)
+static NSString *trimmed(NSTextField *field)
 {
-    [[p menu] addItem:[[NSMenuItem alloc] initWithTitle:title action:NULL keyEquivalent:@""]];
+    return [field.stringValue stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
-static void fill_names(NSPopUpButton *p, const char *(*names)(int), const char *const *strs)
-{
-    for (int i = 0; names ? names(i) != NULL : strs[i] != NULL; i++)
-        add_item(p, S(names ? names(i) : strs[i]));
-}
-
-/* Pages laid out from the top, as the other frontends' are. */
-@interface H89FlippedView : NSView
-@end
-
-@implementation H89FlippedView
-- (BOOL)isFlipped { return YES; }
-@end
-
-/* One bound control. */
+/* One control, and what a new value of it does: a pop-up's item, a checkbox's
+ * 0 or 1, a number. */
 @interface H89Row : NSObject
 @property (nonatomic, strong) NSControl *control;
-@property (nonatomic, strong) NSTextField *label;
-@property (nonatomic) int kind;
-@property (nonatomic) int group;
-@property (nonatomic) int *field;
-@property (nonatomic) const int *values;
-@property (nonatomic) int nvalues;
-@property (nonatomic) uint8_t *byte;
-@property (nonatomic) uint8_t mask;
-@property (nonatomic) const char *key;
-@property (nonatomic) int def;
-@property (nonatomic) int setkind;
-@property (nonatomic) int swField;
+@property (nonatomic, strong) NSControl *second;        /* a number's arrows */
+@property (nonatomic, copy) void (^take)(int value);
 @end
-
 @implementation H89Row
-@end
-
-@interface H89SettingsWindow () <NSTextFieldDelegate>
 @end
 
 @implementation H89SettingsWindow {
     h89session *_session;
     void (^_done)(H89SettingsOutcome outcome);
     h89_config _cfg, _orig;
+    H89SettingsOutcome _outcome;
     BOOL _hostChanged;
-    BOOL _syncing;
-    BOOL _sw501Pending;
     NSMutableArray<H89Row *> *_rows;
-    NSMutableArray<NSView *> *_pages;
-    NSTabView *_tabs;
-    NSTextField *_status, *_roms, *_cpnetDir, *_externalAddr;
+
+    NSPopUpButton *_monitorList;
+    NSMutableArray<NSNumber *> *_monitors;      /* ROMs, by the pop-up's items */
+    NSGridRow *_romNote;
+    NSMutableDictionary<NSNumber *, NSMutableArray<NSGridRow *> *> *_cardRows;
+    NSMutableArray<NSPopUpButton *> *_switches; /* SW501's fields */
+    NSMutableArray<NSGridRow *> *_switchRows;
+    NSTextField *_folder;
+    NSTextField *_address;
+    NSGridRow *_webNote;
+    NSTextField *_delay;
+    NSStepper *_delayStepper;
+
+    NSTextField *_status;
     NSButton *_ok;
-    CGFloat _sw501Y;
-    int _monitors[16], _nmon;
+}
+
++ (NSArray<NSString *> *)paneNames
+{
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (size_t i = 0; i < PAGES; i++) [names addObject:kPages[i][0]];
+    return names;
 }
 
 - (instancetype)initWithSession:(h89session *)session done:(void (^)(H89SettingsOutcome outcome))done
 {
-    NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, WIN_W, WIN_H)
-                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
-                                                backing:NSBackingStoreBuffered
-                                                  defer:YES];
-    self = [super initWithWindow:w];
-    if (!self)
-        return nil;
+    self = [super init];
+    if (!self) return nil;
     _session = session;
     _done = [done copy];
-    _rows = [NSMutableArray array];
-    _pages = [NSMutableArray array];
-    [w setTitle:@"Settings"];
-    [w setReleasedWhenClosed:NO];
-    [w setDelegate:self];
     return self;
 }
 
-/* ---- building rows ------------------------------------------------------------------- */
-
-- (NSTextField *)label:(NSString *)text page:(NSView *)page x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w
+- (void)setHelpContext:(NSString *)context
 {
-    NSTextField *l = [NSTextField labelWithString:text];
-    [l setFrame:NSMakeRect(x, y + 3, w, 18)];
-    [l setLineBreakMode:NSLineBreakByTruncatingTail];
-    [page addSubview:l];
-    return l;
-}
-
-- (H89Row *)addRow:(int)kind page:(NSView *)page label:(NSString *)label
-                 x:(CGFloat)x y:(CGFloat)y lw:(CGFloat)lw cw:(CGFloat)cw
-{
-    H89Row *r = [[H89Row alloc] init];
-    r.kind = kind;
-    if (kind == K_BIT || kind == K_FLAG || kind == K_SET_CHECK) {
-        NSButton *b = [NSButton checkboxWithTitle:label target:self action:@selector(rowChanged:)];
-        [b setFrame:NSMakeRect(x, y, lw + cw, 22)];
-        r.control = b;
-    } else if (kind == K_NUMBER) {
-        NSTextField *f = [[NSTextField alloc] initWithFrame:NSMakeRect(x + lw, y, cw, 22)];
-        r.label = [self label:label page:page x:x y:y w:lw];
-        [f setDelegate:self];
-        r.control = f;
-    } else {
-        NSPopUpButton *p = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(x + lw, y - 1, cw, 25) pullsDown:NO];
-        r.label = [self label:label page:page x:x y:y w:lw];
-        [p setTarget:self];
-        [p setAction:@selector(rowChanged:)];
-        r.control = p;
-    }
-    [page addSubview:r.control];
-    [_rows addObject:r];
-    return r;
-}
-
-- (H89Row *)combo:(NSView *)page label:(NSString *)label x:(CGFloat)x y:(CGFloat)y lw:(CGFloat)lw cw:(CGFloat)cw
-            field:(int *)field names:(const char *(*)(int))names strs:(const char *const *)strs
-           values:(const int *)values count:(int)nvalues
-{
-    H89Row *r = [self addRow:K_COMBO page:page label:label x:x y:y lw:lw cw:cw];
-    NSPopUpButton *p = (NSPopUpButton *)r.control;
-    int sel = *field;
-    r.field = field;
-    r.values = values;
-    r.nvalues = nvalues;
-    fill_names(p, names, strs);
-    if (values)
-        for (int i = 0; i < nvalues; i++)
-            if (values[i] == *field)
-                sel = i;
-    [p selectItemAtIndex:sel];
-    return r;
-}
-
-- (H89Row *)bit:(NSView *)page label:(NSString *)label x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w
-           byte:(uint8_t *)byte mask:(uint8_t)mask
-{
-    H89Row *r = [self addRow:K_BIT page:page label:label x:x y:y lw:w cw:0];
-    r.byte = byte;
-    r.mask = mask;
-    [(NSButton *)r.control setState:(*byte & mask) ? NSControlStateValueOn : NSControlStateValueOff];
-    return r;
-}
-
-- (H89Row *)flag:(NSView *)page label:(NSString *)label x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w field:(int *)field
-{
-    H89Row *r = [self addRow:K_FLAG page:page label:label x:x y:y lw:w cw:0];
-    r.field = field;
-    [(NSButton *)r.control setState:*field ? NSControlStateValueOn : NSControlStateValueOff];
-    return r;
-}
-
-- (H89Row *)number:(NSView *)page label:(NSString *)label x:(CGFloat)x y:(CGFloat)y lw:(CGFloat)lw field:(int *)field
-{
-    H89Row *r = [self addRow:K_NUMBER page:page label:label x:x y:y lw:lw cw:80];
-    r.field = field;
-    _syncing = YES;
-    [(NSTextField *)r.control setStringValue:[NSString stringWithFormat:@"%d", *field]];
-    _syncing = NO;
-    return r;
-}
-
-- (H89Row *)setCheck:(NSView *)page label:(NSString *)label x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w
-                 key:(const char *)key def:(int)def kind:(int)sk
-{
-    H89Row *r = [self addRow:K_SET_CHECK page:page label:label x:x y:y lw:w cw:0];
-    r.key = key;
-    r.def = def;
-    r.setkind = sk;
-    [(NSButton *)r.control setState:h89session_get_int(_session, key, def) ? NSControlStateValueOn
-                                                                           : NSControlStateValueOff];
-    return r;
-}
-
-- (H89Row *)setCombo:(NSView *)page label:(NSString *)label x:(CGFloat)x y:(CGFloat)y lw:(CGFloat)lw cw:(CGFloat)cw
-                 key:(const char *)key def:(int)def strs:(const char *const *)strs kind:(int)sk
-{
-    H89Row *r = [self addRow:K_SET_COMBO page:page label:label x:x y:y lw:lw cw:cw];
-    r.key = key;
-    r.def = def;
-    r.setkind = sk;
-    fill_names((NSPopUpButton *)r.control, NULL, strs);
-    [(NSPopUpButton *)r.control selectItemAtIndex:h89session_get_int(_session, key, def)];
-    return r;
-}
-
-- (void)setGroup:(int)group from:(NSUInteger)start
-{
-    for (NSUInteger i = start; i < [_rows count]; i++)
-        _rows[i].group = group;
-}
-
-/* ---- the state of the whole ------------------------------------------------------------ */
-
-- (BOOL)hasCard:(int)card
-{
-    for (int i = 0; i < H89_SLOTS; i++)
-        if (_cfg.slot[i] == card)
-            return YES;
-    return NO;
-}
-
-static void show_row(H89Row *r, BOOL on)
-{
-    [r.control setHidden:!on];
-    [r.label setHidden:!on];
-}
-
-- (void)changed
-{
-    char why[256];
-    const int ok = h89_config_validate(&_cfg, why, sizeof why);
-    if (!ok)
-        [_status setStringValue:[NSString stringWithFormat:@"This machine cannot be built: %@", S(why)]];
-    else if (memcmp(&_cfg, &_orig, sizeof _cfg) == 0)
-        [_status setStringValue:@"Configuration: as it is now"];
-    else
-        [_status setStringValue:@"Configuration: changed — applied by a power cycle"];
-    [_status setTextColor:ok ? [NSColor labelColor] : [NSColor systemRedColor]];
-    [_ok setEnabled:ok != 0];
-    for (H89Row *r in _rows) {
-        switch (r.group) {
-        case G_H17: show_row(r, [self hasCard:H89_CARD_H17]); break;
-        case G_H37: show_row(r, [self hasCard:H89_CARD_H37]); break;
-        case G_MMS316: show_row(r, [self hasCard:H89_CARD_MMS77316]); break;
-        case G_MMS320: show_row(r, [self hasCard:H89_CARD_MMS77320]); break;
-        case G_FUJI: [r.control setEnabled:[self hasCard:H89_CARD_FUJINET]]; break;
-        default: break;
-        }
-    }
-    /* after the action that got here: it may be one of the rows rebuilt */
-    if (!_sw501Pending) {
-        _sw501Pending = YES;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self->_sw501Pending = NO;
-            [self rebuildSW501];
-        });
-    }
-}
-
-/* SW501's fields are the monitor's; with "from the slots" on, the device
- * fields show what the slots make them and cannot be changed. */
-- (void)rebuildSW501
-{
-    const char *mon = _cfg.monitor;
-    const uint8_t eff = h89_config_effective_sw501(&_cfg);
-    const uint8_t automask = _cfg.sw501_auto ? h89_sw501_auto_mask(mon) : 0;
-    const int n = h89_sw501_field_count(mon);
-    NSMutableArray<H89Row *> *keep = [NSMutableArray array];
-
-    if ([_pages count] < NPAGES)
-        return;
-    for (H89Row *r in _rows) {
-        if (r.group == G_SW501) {
-            [r.control removeFromSuperview];
-            [r.label removeFromSuperview];
-            continue;
-        }
-        [keep addObject:r];
-    }
-    [_rows setArray:keep];
-    _syncing = YES;
-    for (int f = 0; f < n; f++) {
-        H89Row *r = [self addRow:K_SW501 page:_pages[2] label:S(h89_sw501_field_name(mon, f))
-                               x:16 y:_sw501Y + f * 28 lw:220 cw:260];
-        NSPopUpButton *p = (NSPopUpButton *)r.control;
-        const uint8_t mask = h89_sw501_field_mask(mon, f);
-        r.group = G_SW501;
-        r.swField = f;
-        for (int o = 0; o < h89_sw501_option_count(mon, f); o++) {
-            add_item(p, S(h89_sw501_option_name(mon, f, o)));
-            if ((uint8_t)(eff & mask) == h89_sw501_option_value(mon, f, o))
-                [p selectItemAtIndex:o];
-        }
-        [p setEnabled:(mask & automask) == 0];
-    }
-    _syncing = NO;
-}
-
-- (void)fillMonitors:(H89Row *)r
-{
-    NSPopUpButton *p = (NSPopUpButton *)r.control;
-    int sel = -1;
-    [p removeAllItems];
-    _nmon = h89session_monitors(_session, _monitors, 15);
-    for (int i = 0; i < _nmon; i++) {
-        const h89_rom_info *info = h89_rom_at(_monitors[i]);
-        add_item(p, S(info ? info->desc : "?"));
-        if (info && !strcmp(info->file, _cfg.monitor))
-            sel = i;
-    }
-    if (sel < 0 && _cfg.monitor[0]) {
-        const int idx = h89_rom_find_file(_cfg.monitor);
-        const h89_rom_info *info = idx >= 0 ? h89_rom_at(idx) : NULL;
-        add_item(p, [NSString stringWithFormat:@"%@ (not imported)", S(info ? info->desc : _cfg.monitor)]);
-        _monitors[_nmon] = idx;
-        sel = _nmon++;
-    }
-    [p selectItemAtIndex:sel];
-}
-
-- (void)refreshRomsText
-{
-    char what[512];
-    if (h89session_missing_roms(_session, what, sizeof what) > 0)
-        [_roms setStringValue:[NSString stringWithFormat:@"Still needed: %@", S(what)]];
-    else
-        [_roms setStringValue:@"Everything this machine needs is imported"];
-}
-
-/* ---- handlers ------------------------------------------------------------------------------- */
-
-- (H89Row *)rowFor:(id)control
-{
-    for (H89Row *r in _rows)
-        if (r.control == control)
-            return r;
-    return nil;
-}
-
-- (void)onRow:(H89Row *)r
-{
-    NSInteger sel;
-    if (_syncing || !r)
-        return;
-    switch (r.kind) {
-    case K_COMBO:
-        sel = [(NSPopUpButton *)r.control indexOfSelectedItem];
-        if (sel < 0)
-            return;
-        if (r.values)
-            *r.field = sel < r.nvalues ? r.values[sel] : *r.field;
-        else
-            *r.field = (int)sel;
-        [self changed];
-        return;
-    case K_MONITOR:
-        sel = [(NSPopUpButton *)r.control indexOfSelectedItem];
-        if (sel >= 0 && sel < _nmon && _monitors[sel] >= 0)
-            snprintf(_cfg.monitor, sizeof _cfg.monitor, "%s", h89_rom_at(_monitors[sel])->file);
-        [self changed];
-        return;
-    case K_BAUD:
-        sel = [(NSPopUpButton *)r.control indexOfSelectedItem];
-        if (sel >= 0)
-            _cfg.sw401 = (uint8_t)((_cfg.sw401 & 0xf0) | (sel + 1));
-        [self changed];
-        return;
-    case K_SW501: {
-        const uint8_t mask = h89_sw501_field_mask(_cfg.monitor, r.swField);
-        sel = [(NSPopUpButton *)r.control indexOfSelectedItem];
-        if (sel >= 0)
-            _cfg.sw501 = (uint8_t)((_cfg.sw501 & (uint8_t)~mask) |
-                                   h89_sw501_option_value(_cfg.monitor, r.swField, (int)sel));
-        [self changed];
-        return;
-    }
-    case K_BIT:
-        if ([(NSButton *)r.control state] == NSControlStateValueOn)
-            *r.byte |= r.mask;
-        else
-            *r.byte &= (uint8_t)~r.mask;
-        [self changed];
-        return;
-    case K_FLAG:
-        *r.field = [(NSButton *)r.control state] == NSControlStateValueOn;
-        [self changed];
-        return;
-    case K_NUMBER:
-        *r.field = [[(NSTextField *)r.control stringValue] intValue];
-        [self changed];
-        return;
-    case K_SET_CHECK:
-    case K_SET_COMBO: {
-        const int v = r.kind == K_SET_CHECK ? [(NSButton *)r.control state] == NSControlStateValueOn
-                                            : (int)[(NSPopUpButton *)r.control indexOfSelectedItem];
-        if (v < 0 || h89session_get_int(_session, r.key, r.def) == v)
-            return;
-        h89session_set_int(_session, r.key, v);
-        if (!strcmp(r.key, "fujinet_external"))
-            [_externalAddr setEnabled:v != 0];
-        if (r.setkind == S_HOST) {
-            _hostChanged = YES;
-        } else if (r.setkind == S_VIEW) {
-            h89session_apply_view(_session);
-            [[NSNotificationCenter defaultCenter] postNotificationName:H89ViewSettingsChangedNotification
-                                                                object:self];
-        }
-        return;
-    }
-    default:
-        return;
-    }
-}
-
-- (void)rowChanged:(id)sender
-{
-    [self onRow:[self rowFor:sender]];
-}
-
-- (void)controlTextDidChange:(NSNotification *)note
-{
-    [self onRow:[self rowFor:[note object]]];
-}
-
-- (void)volumeChanged:(id)sender
-{
-    h89session_set_volume(_session, [(NSSlider *)sender intValue]);
-}
-
-- (void)importRoms:(id)sender
-{
-    NSOpenPanel *panel = [NSOpenPanel openPanel];
-    (void)sender;
-    [panel setAllowsMultipleSelection:YES];
-    [panel setCanChooseFiles:YES];
-    [panel setCanChooseDirectories:NO];
-    [panel setTitle:@"Import System ROMs"];
-    [panel setMessage:@"MAME's h89.zip and heath_tlb.zip, or loose ROM images"];
-    [panel beginSheetModalForWindow:[self window] completionHandler:^(NSModalResponse response) {
-        NSMutableString *log = [NSMutableString string];
-        int total = 0;
-        if (response != NSModalResponseOK)
-            return;
-        for (NSURL *url in [panel URLs]) {
-            char msg[1024];
-            const int n = h89session_import_roms(self->_session, [url fileSystemRepresentation], msg, sizeof msg);
-            if (n > 0)
-                total += n;
-            if ([log length])
-                [log appendString:@"\n\n"];
-            [log appendString:S(msg)];
-        }
-        for (H89Row *r in self->_rows)
-            if (r.kind == K_MONITOR)
-                [self fillMonitors:r];
-        [self refreshRomsText];
-        [self changed];
-        /* once the panel's sheet is gone */
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSAlert *alert = [[NSAlert alloc] init];
-            [alert setMessageText:total > 0 ? @"ROMs Imported" : @"Nothing Imported"];
-            [alert setInformativeText:log];
-            [alert setAlertStyle:total > 0 ? NSAlertStyleInformational : NSAlertStyleWarning];
-            [alert beginSheetModalForWindow:[self window] completionHandler:nil];
-        });
-    }];
-}
-
-- (void)chooseCpnetFolder:(id)sender
-{
-    NSOpenPanel *panel = [NSOpenPanel openPanel];
-    (void)sender;
-    [panel setCanChooseFiles:NO];
-    [panel setCanChooseDirectories:YES];
-    [panel setCanCreateDirectories:YES];
-    [panel setAllowsMultipleSelection:NO];
-    [panel setTitle:@"The CP/NET Host Folder"];
-    [panel setPrompt:@"Choose"];
-    [panel beginSheetModalForWindow:[self window] completionHandler:^(NSModalResponse response) {
-        const char *path;
-        if (response != NSModalResponseOK || ![panel URL])
-            return;
-        path = [[panel URL] fileSystemRepresentation];
-        snprintf(self->_cfg.cpnet_root, sizeof self->_cfg.cpnet_root, "%s", path);
-        [self->_cpnetDir setStringValue:S(path)];
-        [self changed];
-    }];
-}
-
-- (void)openWebUI:(id)sender
-{
-    NSURL *url;
-    (void)sender;
-    if (!h89session_fujinet_running(_session))
-        return;
-    url = [NSURL URLWithString:S(h89session_fujinet_webui_url(_session))];
-    if (url)
-        [[NSWorkspace sharedWorkspace] openURL:url];
-}
-
-/* ---- closing ---------------------------------------------------------------------------------- */
-
-- (void)finish:(BOOL)accepted
-{
-    H89SettingsOutcome outcome = H89SettingsNothing;
-    const BOOL changedCfg = memcmp(&_cfg, &_orig, sizeof _cfg) != 0;
-    const BOOL running = h89session_is_running(_session) != 0;
-
-    if (accepted && changedCfg) {
-        const BOOL needs = running && h89session_config_needs_power_cycle(_session, &_cfg);
-        h89session_set_config(_session, &_cfg);
-        if (!running) {
-            outcome = H89SettingsPowerCycle;    /* the delegate starts it */
-        } else if (needs) {
-            NSAlert *alert = [[NSAlert alloc] init];
-            [alert setMessageText:@"Power Cycle the H89?"];
-            [alert setInformativeText:@"The new configuration takes effect when the H89 is switched off and on. "
-                                      @"The disks are written back first, and go back in their drives."];
-            [alert addButtonWithTitle:@"Power Cycle"];
-            [alert addButtonWithTitle:@"Not Now"];
-            if ([alert runModal] == NSAlertFirstButtonReturn)
-                outcome = H89SettingsPowerCycle;
-        }
-    }
-    h89session_settings_flush(_session);
-    /* FujiNet or audio switched: a restart, which builds the new
-     * configuration too */
-    if (_hostChanged)
-        outcome = H89SettingsRestart;
-    _hostChanged = NO;
-    [[self window] orderOut:nil];
-    if (_done)
-        _done(outcome);
-}
-
-- (void)okPressed:(id)sender
-{
-    char why[256];
-    (void)sender;
-    if (!h89_config_validate(&_cfg, why, sizeof why)) {
-        NSAlert *alert = [[NSAlert alloc] init];
-        [alert setMessageText:@"This Machine Cannot Be Built"];
-        [alert setInformativeText:S(why)];
-        [alert setAlertStyle:NSAlertStyleWarning];
-        [alert beginSheetModalForWindow:[self window] completionHandler:nil];
-        return;
-    }
-    if (h89session_get_int(_session, "fujinet_external", 0)) {
-        NSString *addr = [[_externalAddr stringValue]
-            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        char hostName[64];
-        int port;
-        if (h89session_parse_hostport([addr UTF8String], hostName, sizeof hostName, &port) != 0) {
-            NSAlert *alert = [[NSAlert alloc] init];
-            [alert setMessageText:@"External FujiNet"];
-            [alert setInformativeText:[NSString stringWithFormat:@"\"%@\" is not an address:port. "
-                                                                 @"Example: 127.0.0.1:11512", addr]];
-            [alert setAlertStyle:NSAlertStyleWarning];
-            [alert beginSheetModalForWindow:[self window] completionHandler:nil];
-            return;
-        }
-    }
-    {
-        NSString *addr = [[_externalAddr stringValue]
-            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (![addr isEqualToString:S(h89session_get_str(_session, "fujinet_external_addr", ""))]) {
-            h89session_set_str(_session, "fujinet_external_addr", [addr UTF8String]);
-            _hostChanged = YES;
-        }
-    }
-    [self finish:YES];
-}
-
-- (void)cancelPressed:(id)sender
-{
-    (void)sender;
-    [self finish:NO];
-}
-
-- (BOOL)windowShouldClose:(NSWindow *)sender
-{
-    (void)sender;
-    [self finish:NO];
-    return NO;
-}
-
-/* Help's contexts (h89help.h): "prefs/" and the page's key */
-- (void)updateHelpContext
-{
-    NSString *ident = _tabs.selectedTabViewItem.identifier;
-    H89SetHelpContext([self window], [@"prefs/" stringByAppendingString:ident ? ident : @"machine"]);
-}
-
-- (void)tabView:(NSTabView *)tabView didSelectTabViewItem:(NSTabViewItem *)tabViewItem
-{
-    (void)tabView;
-    (void)tabViewItem;
-    [self updateHelpContext];
-    [self changed];
-}
-
-/* ---- the pages ----------------------------------------------------------------------------------- */
-
-- (void)buildMachine:(NSView *)p
-{
-    H89Row *r;
-    NSButton *btn;
-    CGFloat y = 12;
-    [self combo:p label:@"Model" x:16 y:y lw:160 cw:300 field:&_cfg.model names:h89_model_name strs:NULL
-         values:NULL count:0];
-    y += 30;
-    [self combo:p label:@"Memory" x:16 y:y lw:160 cw:300 field:&_cfg.memory names:h89_memory_name strs:NULL
-         values:NULL count:0];
-    y += 30;
-    [self combo:p label:@"Memory slot P503" x:16 y:y lw:160 cw:300 field:&_cfg.p503 names:h89_p503_name strs:NULL
-         values:NULL count:0];
-    y += 30;
-    r = [self addRow:K_MONITOR page:p label:@"Monitor ROM" x:16 y:y lw:160 cw:420];
-    [self fillMonitors:r];
-    y += 30;
-    [self combo:p label:@"Speed-up" x:16 y:y lw:160 cw:300 field:&_cfg.speedup names:NULL strs:kSpeedupNames
-         values:kSpeedups count:10];
-    y += 40;
-    [self label:@"System ROMs (imported from MAME's h89.zip and heath_tlb.zip):" page:p x:16 y:y w:580];
-    y += 24;
-    _roms = [self label:@"" page:p x:16 y:y w:580];
-    btn = [NSButton buttonWithTitle:@"Import…" target:self action:@selector(importRoms:)];
-    [btn setFrame:NSMakeRect(600, y - 3, 100, 28)];
-    [p addSubview:btn];
-    [self refreshRomsText];
-}
-
-- (void)buildSlots:(NSView *)p
-{
-    static const char *const slot[] = { "Slot P504", "Slot P505", "Slot P506" };
-    NSUInteger start;
-    CGFloat y = 12;
-    for (int i = 0; i < H89_SLOTS; i++, y += 28)
-        [self combo:p label:S(slot[i]) x:16 y:y lw:110 cw:220 field:&_cfg.slot[i] names:h89_card_name strs:NULL
-             values:NULL count:0];
-    y += 8;
-    start = [_rows count];
-    for (int i = 0; i < H89_H17_DRIVES; i++, y += 28)
-        [self combo:p label:[NSString stringWithFormat:@"H17 drive %d", i + 1] x:16 y:y lw:110 cw:220
-              field:&_cfg.h17_drive[i] names:h89_h17_drive_name strs:NULL values:NULL count:0];
-    [self setGroup:G_H17 from:start];
-    y += 8;
-    start = [_rows count];
-    for (int i = 0; i < H89_H37_DRIVES; i++, y += 28)
-        [self combo:p label:[NSString stringWithFormat:@"Z-89-37 drive %d", i + 1] x:16 y:y lw:110 cw:220
-              field:&_cfg.h37_drive[i] names:h89_fdd_name strs:NULL values:NULL count:0];
-    [self setGroup:G_H37 from:start];
-    y = 12;
-    start = [_rows count];
-    for (int i = 0; i < H89_MMS316_DRIVES; i++, y += 28)
-        [self combo:p label:[NSString stringWithFormat:@"77316 unit %d (%@)", i + 1, i < 4 ? @"8\"" : @"5\""]
-                  x:370 y:y lw:130 cw:200 field:&_cfg.mms316_drive[i] names:h89_fdd_name strs:NULL
-             values:NULL count:0];
-    [self setGroup:G_MMS316 from:start];
-    y += 8;
-    start = [_rows count];
-    [self combo:p label:@"77320 port" x:370 y:y lw:130 cw:200 field:&_cfg.mms320_port names:NULL strs:kPortNames
-         values:kPorts count:2];
-    y += 28;
-    [self combo:p label:@"77320 interrupt" x:370 y:y lw:130 cw:200 field:&_cfg.mms320_intr names:NULL
-           strs:kIntNames values:kInts count:4];
-    y += 28;
-    for (int i = 0; i < H89_MMS320_DRIVES; i++, y += 28)
-        [self combo:p label:[NSString stringWithFormat:@"77320 unit %d", i] x:370 y:y lw:130 cw:200
-              field:&_cfg.mms320_drive[i] names:h89_sasi_name strs:NULL values:NULL count:0];
-    [self setGroup:G_MMS320 from:start];
-}
-
-- (void)buildSwitches:(NSView *)p
-{
-    static const char *const bauds[] = { "110", "150", "300", "600", "1200", "1800", "2000", "2400", "3600",
-                                         "4800", "7200", "9600", "19200", NULL };
-    static const struct { const char *name; uint8_t mask; } sw402[] = {
-        { "Block cursor", 0x01 }, { "No key click", 0x02 }, { "Wrap at the end of a line", 0x04 },
-        { "Line feed on carriage return", 0x08 }, { "Carriage return on line feed", 0x10 },
-        { "ANSI mode at power-up", 0x20 }, { "Keypad shifted", 0x40 }, { "50 Hz refresh", 0x80 },
-    };
-    H89Row *r;
-    CGFloat y = 12;
-    int code;
-    [self label:@"SW501 (CPU board): read by the monitor at power-up" page:p x:16 y:y w:600];
-    y += 24;
-    [self flag:p label:@"Set the device switches from the slots" x:16 y:y w:400 field:&_cfg.sw501_auto];
-    y += 28;
-    _sw501Y = y;
-    y += 8 * 28;
-    [self label:@"SW401 (H19: the line)" page:p x:16 y:y w:300];
-    [self label:@"SW402 (H19: the terminal)" page:p x:370 y:y w:300];
-    y += 24;
-    r = [self addRow:K_BAUD page:p label:@"Baud rate" x:16 y:y lw:110 cw:120];
-    fill_names((NSPopUpButton *)r.control, NULL, bauds);
-    code = _cfg.sw401 & 0x0f;
-    [(NSPopUpButton *)r.control selectItemAtIndex:code >= 1 && code <= 13 ? code - 1 : 11];
-    [self bit:p label:@"Parity" x:16 y:y + 28 w:300 byte:&_cfg.sw401 mask:0x10];
-    [self bit:p label:@"Even parity" x:16 y:y + 52 w:300 byte:&_cfg.sw401 mask:0x20];
-    [self bit:p label:@"Stick parity" x:16 y:y + 76 w:300 byte:&_cfg.sw401 mask:0x40];
-    [self bit:p label:@"Full duplex" x:16 y:y + 100 w:300 byte:&_cfg.sw401 mask:0x80];
-    for (int i = 0; i < 8; i++)
-        [self bit:p label:S(sw402[i].name) x:370 y:y + i * 24 w:300 byte:&_cfg.sw402 mask:sw402[i].mask];
-}
-
-- (void)buildCpnet:(NSView *)p
-{
-    NSButton *btn;
-    CGFloat y = 12;
-    [self label:@"A host folder served to CP/NET as its drives: a, b, … are folders inside it"
-           page:p x:16 y:y w:660];
-    y += 28;
-    [self flag:p label:@"CP/NET device" x:16 y:y w:300 field:&_cfg.cpnet_enabled];
-    y += 30;
-    [self number:p label:@"Port" x:16 y:y lw:110 field:&_cfg.cpnet_port];
-    y += 30;
-    [self number:p label:@"Client ID" x:16 y:y lw:110 field:&_cfg.cpnet_clientid];
-    y += 30;
-    [self label:@"Host folder" page:p x:16 y:y w:110];
-    _cpnetDir = [self label:_cfg.cpnet_root[0] ? S(_cfg.cpnet_root) : @"(the default)" page:p x:126 y:y w:460];
-    [_cpnetDir setLineBreakMode:NSLineBreakByTruncatingMiddle];
-    btn = [NSButton buttonWithTitle:@"Choose…" target:self action:@selector(chooseCpnetFolder:)];
-    [btn setFrame:NSMakeRect(600, y - 3, 100, 28)];
-    [p addSubview:btn];
-}
-
-- (void)buildDisplay:(NSView *)p
-{
-    static const char *const phosphors[] = { "White (P4)", "Green (P1)", "Amber (P3)", NULL };
-    static const char *const aspects[] = { "The tube's 4:3", "Square pixels", NULL };
-    NSSlider *volume;
-    CGFloat y = 12;
-    [self setCombo:p label:@"Phosphor" x:16 y:y lw:110 cw:200 key:"view.phosphor" def:0 strs:phosphors kind:S_VIEW];
-    y += 30;
-    [self setCheck:p label:@"Scanlines" x:16 y:y w:300 key:"view.scanlines" def:0 kind:S_VIEW];
-    y += 26;
-    [self setCheck:p label:@"Blinking cursor" x:16 y:y w:300 key:"view.cursor_blink" def:1 kind:S_VIEW];
-    y += 26;
-    [self setCombo:p label:@"Aspect" x:16 y:y lw:110 cw:200 key:"view.aspect" def:0 strs:aspects kind:S_VIEW];
-    y += 30;
-    [self setCheck:p label:@"Smooth scaling" x:16 y:y w:300 key:"view.smooth" def:1 kind:S_VIEW];
-    y += 40;
-    [self setCheck:p label:@"Enable audio (applied when Settings closes)" x:16 y:y w:400 key:"enable_audio" def:1
-              kind:S_HOST];
-    y += 28;
-    [self label:@"Volume" page:p x:16 y:y w:110];
-    volume = [NSSlider sliderWithValue:h89session_get_int(_session, "sound.volume", 70) minValue:0 maxValue:100
-                                target:self action:@selector(volumeChanged:)];
-    [volume setContinuous:YES];
-    [volume setFrame:NSMakeRect(126, y, 220, 24)];
-    [p addSubview:volume];
-    y += 34;
-    [self setCheck:p label:@"Bell" x:16 y:y w:300 key:"sound.bell" def:1 kind:S_LIVE];
-    y += 26;
-    [self setCheck:p label:@"Key click (unless SW402 or ESC x2 turns it off)" x:16 y:y w:400 key:"sound.click"
-               def:1 kind:S_LIVE];
-    y += 26;
-    [self setCheck:p label:@"Visual bell (flash the screen)" x:16 y:y w:400 key:"sound.visual_bell" def:0
-              kind:S_LIVE];
-}
-
-- (void)buildFujinet:(NSView *)p
-{
-    H89Row *r;
-    NSButton *btn;
-    CGFloat y = 12;
-    [self setCheck:p label:@"Enable FujiNet (applied when Settings closes)" x:16 y:y w:400 key:"enable_fujinet"
-               def:1 kind:S_HOST];
-    y += 30;
-    [self setCheck:p label:@"Use external FujiNet (dial another instance)" x:16 y:y w:400
-               key:"fujinet_external" def:0 kind:S_HOST];
-    y += 30;
-    [self label:@"Address:port" page:p x:16 y:y + 3 w:110];
-    _externalAddr = [NSTextField textFieldWithString:S(h89session_get_str(_session, "fujinet_external_addr", ""))];
-    [_externalAddr setPlaceholderString:@"127.0.0.1:11512"];
-    [_externalAddr setFrame:NSMakeRect(126, y, 240, 24)];
-    [_externalAddr setEnabled:h89session_get_int(_session, "fujinet_external", 0) != 0];
-    [p addSubview:_externalAddr];
-    y += 34;
-    [self label:(h89session_fujinet_external(_session)
-                     ? @"Web UI: FujiNet is external"
-                     : [NSString stringWithFormat:@"Web UI: %@", S(h89session_fujinet_webui_url(_session))])
-           page:p x:16 y:y w:400];
-    btn = [NSButton buttonWithTitle:@"Open" target:self action:@selector(openWebUI:)];
-    [btn setFrame:NSMakeRect(420, y - 3, 80, 28)];
-    [p addSubview:btn];
-    y += 34;
-    r = [self number:p label:@"Card handshake delay (cycles)" x:16 y:y lw:220 field:&_cfg.fujinet_ack_delay];
-    r.group = G_FUJI;
-}
-
-- (void)build
-{
-    H89FlippedView *content = [[H89FlippedView alloc] initWithFrame:NSMakeRect(0, 0, WIN_W, WIN_H)];
-    NSButton *cancel;
-
-    [[self window] setContentView:content];
-    [_rows removeAllObjects];
-    [_pages removeAllObjects];
-
-    _status = [NSTextField labelWithString:@""];
-    [_status setFrame:NSMakeRect(16, 12, WIN_W - 32, 18)];
-    [_status setLineBreakMode:NSLineBreakByTruncatingTail];
-    [content addSubview:_status];
-
-    _tabs = [[NSTabView alloc] initWithFrame:NSMakeRect(12, 38, WIN_W - 24, WIN_H - 38 - 56)];
-    for (int i = 0; i < NPAGES; i++) {
-        NSTabViewItem *item = [[NSTabViewItem alloc] initWithIdentifier:S(kPageKeys[i])];
-        H89FlippedView *page = [[H89FlippedView alloc] initWithFrame:NSMakeRect(0, 0, WIN_W - 40, WIN_H - 140)];
-        [item setLabel:S(kPageNames[i])];
-        [item setView:page];
-        [_tabs addTabViewItem:item];
-        [_pages addObject:page];
-    }
-    [content addSubview:_tabs];
-
-    [self buildMachine:_pages[0]];
-    [self buildSlots:_pages[1]];
-    [self buildSwitches:_pages[2]];
-    [self buildCpnet:_pages[3]];
-    [self buildDisplay:_pages[4]];
-    [self buildFujinet:_pages[5]];
-
-    cancel = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(cancelPressed:)];
-    [cancel setKeyEquivalent:@"\033"];
-    [cancel setFrame:NSMakeRect(WIN_W - 16 - 2 * 100 - 8, WIN_H - 44, 100, 30)];
-    [content addSubview:cancel];
-    _ok = [NSButton buttonWithTitle:@"OK" target:self action:@selector(okPressed:)];
-    [_ok setKeyEquivalent:@"\r"];
-    [_ok setFrame:NSMakeRect(WIN_W - 16 - 100, WIN_H - 44, 100, 30)];
-    [content addSubview:_ok];
-    {
-        NSButton *helpBtn = H89HelpButton(nil);
-        [helpBtn setFrameOrigin:NSMakePoint(16, WIN_H - 42)];
-        [content addSubview:helpBtn];
-    }
-
-    /* after the tabs are filled, so adding them does not run it */
-    [_tabs setDelegate:self];
-    [self updateHelpContext];
+    for (size_t i = 0; i < PAGES; i++)
+        if ([context isEqual:[@"prefs/" stringByAppendingString:kPages[i][0]]])
+            context = [@"prefs/" stringByAppendingString:kPages[i][1]];
+    H89SetHelpContext(self.window, context);
 }
 
 - (void)showOnPage:(NSString *)page
 {
-    const char *want = page ? [page UTF8String] : NULL;
-    if (![[self window] isVisible]) {
-        h89session_get_config(_session, &_cfg);
-        _orig = _cfg;
-        _hostChanged = NO;
-        [self build];
-        [self changed];
-        if (!want)
-            want = getenv("H89_PREFS_PAGE");
-        [[self window] center];
-    }
-    for (int i = 0; want && i < NPAGES; i++)
-        if (!strcmp(want, kPageKeys[i]))
-            [_tabs selectTabViewItemAtIndex:i];
-    [[self window] makeKeyAndOrderFront:nil];
+    const char *asked = getenv("H89_PREFS_PAGE");
+    if (!page && !self.window.visible && asked) page = str(asked);
+    for (size_t i = 0; i < PAGES; i++)
+        if ([page isEqual:kPages[i][1]]) {
+            [self showPane:kPages[i][0]];
+            return;
+        }
+    [self show];
 }
 
+/* ---- rows ---------------------------------------------------------------- */
+
+- (void)bind:(NSControl *)control take:(void (^)(int value))take
+{
+    H89Row *row = [[H89Row alloc] init];
+    row.control = control;
+    row.take = take;
+    [_rows addObject:row];
+}
+
+- (void)rowChanged:(NSControl *)sender
+{
+    for (H89Row *row in _rows) {
+        if (row.control != sender && row.second != sender) continue;
+        int value = sender.intValue;
+        if ([sender isKindOfClass:[NSPopUpButton class]])
+            value = (int)((NSPopUpButton *)sender).indexOfSelectedItem;
+        else if ([sender isKindOfClass:[NSButton class]])
+            value = ((NSButton *)sender).state == NSControlStateValueOn;
+        if (value < 0 && [sender isKindOfClass:[NSPopUpButton class]]) return;
+        if (row.second) row.control.intValue = row.second.intValue = value;
+        row.take(value);
+        break;
+    }
+    [self changed];
+}
+
+/* One of the configuration's choices: its value is the item's place, or
+ * values' there. */
+- (NSGridRow *)choice:(NSString *)label names:(NSArray<NSString *> *)names field:(int *)field
+               values:(const int *)values into:(FujiSettingsForm *)form
+{
+    NSInteger selected = values ? 0 : *field;
+    for (int i = 0; values && i < (int)names.count; i++)
+        if (values[i] == *field) selected = i;
+    NSPopUpButton *popup = FujiSettingsPopUp(names, selected, self, @selector(rowChanged:));
+    [self bind:popup take:^(int value) { *field = values ? values[value] : value; }];
+    return [form addLabel:label control:popup];
+}
+
+- (NSButton *)box:(NSString *)title on:(BOOL)checked take:(void (^)(int value))take
+             into:(FujiSettingsForm *)form
+{
+    NSButton *box = FujiSettingsCheckBox(title, checked, self, @selector(rowChanged:));
+    [self bind:box take:take];
+    [form addLabel:nil control:box];
+    return box;
+}
+
+- (void)bit:(NSString *)title byte:(uint8_t *)byte mask:(uint8_t)mask into:(FujiSettingsForm *)form
+{
+    [self box:title on:(*byte & mask) != 0 take:^(int value) {
+        *byte = (uint8_t)(value ? *byte | mask : *byte & ~mask);
+    } into:form];
+}
+
+- (NSTextField *)number:(NSString *)label field:(int *)field max:(int)max into:(FujiSettingsForm *)form
+{
+    NSTextField *number;
+    NSStepper *stepper;
+    [form addLabel:label control:FujiSettingsNumber(0, self, @selector(rowChanged:), &number, &stepper)];
+    stepper.maxValue = max;
+    number.intValue = stepper.intValue = *field;
+    [self bind:number take:^(int value) { *field = value; }];
+    _rows.lastObject.second = stepper;
+    return number;
+}
+
+/* A setting of the app's, not of the configuration: stored as it is changed.
+ * A view setting is applied then; a host one restarts the session later. */
+- (void)store:(const char *)key value:(int)value fallback:(int)def view:(BOOL)view host:(BOOL)host
+{
+    if (h89session_get_int(_session, key, def) == value) return;
+    h89session_set_int(_session, key, value);
+    if (host) _hostChanged = YES;
+    if (!view) return;
+    h89session_apply_view(_session);
+    [NSNotificationCenter.defaultCenter postNotificationName:H89ViewSettingsChangedNotification object:self];
+}
+
+- (void)setting:(NSString *)title key:(const char *)key fallback:(int)def view:(BOOL)view host:(BOOL)host
+           into:(FujiSettingsForm *)form
+{
+    __weak H89SettingsWindow *weakSelf = self;
+    [self box:title on:h89session_get_int(_session, key, def) != 0 take:^(int value) {
+        [weakSelf store:key value:value fallback:def view:view host:host];
+    } into:form];
+}
+
+- (void)viewChoice:(NSString *)label names:(NSArray<NSString *> *)names key:(const char *)key
+              into:(FujiSettingsForm *)form
+{
+    __weak H89SettingsWindow *weakSelf = self;
+    NSPopUpButton *popup = FujiSettingsPopUp(names, h89session_get_int(_session, key, 0), self,
+                                             @selector(rowChanged:));
+    [self bind:popup take:^(int value) {
+        [weakSelf store:key value:value fallback:0 view:YES host:NO];
+    }];
+    [form addLabel:label control:popup];
+}
+
+/* ---- the configuration as a whole ---------------------------------------- */
+
+- (BOOL)hasCard:(int)card
+{
+    for (int i = 0; i < H89_SLOTS; i++)
+        if (_cfg.slot[i] == card) return YES;
+    return NO;
+}
+
+/* Something was changed: whether the machine can be built, and the rows that
+ * depend on others. */
+- (void)changed
+{
+    char why[256] = "";
+    const BOOL good = h89_config_validate(&_cfg, why, sizeof why) != 0;
+    _ok.enabled = good;
+    _status.textColor = good ? NSColor.secondaryLabelColor : NSColor.systemRedColor;
+    _status.stringValue = !good
+        ? [@"This machine cannot be built: " stringByAppendingString:str(why)]
+        : memcmp(&_cfg, &_orig, sizeof _cfg) == 0
+            ? @"The configuration is as it is now."
+            : @"The configuration is changed: OK applies it with a power cycle.";
+    for (NSNumber *card in _cardRows) {
+        const BOOL fitted = [self hasCard:card.intValue];
+        for (NSGridRow *row in _cardRows[card]) row.hidden = !fitted;
+    }
+    _delay.enabled = _delayStepper.enabled = [self hasCard:H89_CARD_FUJINET];
+    [self refreshSwitches];
+    [self fitWindow];
+}
+
+/* SW501's fields are the monitor's. Set from the slots, the device fields show
+ * what the slots make them and cannot be changed. */
+- (void)refreshSwitches
+{
+    const char *monitor = _cfg.monitor;
+    const uint8_t set = h89_config_effective_sw501(&_cfg);
+    const uint8_t fixed = _cfg.sw501_auto ? h89_sw501_auto_mask(monitor) : 0;
+    const int count = h89_sw501_field_count(monitor);
+    for (int i = 0; i < (int)_switches.count; i++) {
+        NSPopUpButton *popup = _switches[(NSUInteger)i];
+        _switchRows[(NSUInteger)i].hidden = i >= count;
+        if (i >= count) continue;
+        const uint8_t mask = h89_sw501_field_mask(monitor, i);
+        /* "Disk I/O #2 (174Q)": the label's column is narrow */
+        [FujiSettingsForm setLabel:_switchRows[(NSUInteger)i]
+                              text:[str(h89_sw501_field_name(monitor, i))
+                                       stringByReplacingOccurrencesOfString:@"(port " withString:@"("]];
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        NSInteger selected = -1;
+        for (int o = 0; o < h89_sw501_option_count(monitor, i); o++) {
+            [names addObject:str(h89_sw501_option_name(monitor, i, o))];
+            if ((uint8_t)(set & mask) == h89_sw501_option_value(monitor, i, o)) selected = o;
+        }
+        if (![popup.itemTitles isEqual:names]) {        /* another monitor's */
+            [popup removeAllItems];
+            for (NSString *name in names)               /* the menu keeps two of the same name */
+                [popup.menu addItemWithTitle:name action:nil keyEquivalent:@""];
+        }
+        [popup selectItemAtIndex:selected];
+        popup.enabled = (mask & fixed) == 0;
+    }
+}
+
+- (void)setSwitch:(int)field option:(int)option
+{
+    const uint8_t mask = h89_sw501_field_mask(_cfg.monitor, field);
+    _cfg.sw501 = (uint8_t)((_cfg.sw501 & (uint8_t)~mask) |
+                           h89_sw501_option_value(_cfg.monitor, field, option));
+}
+
+- (void)panesBuilt
+{
+    [self refreshRoms];
+    [self refreshWebUI];
+    [self changed];
+}
+
+- (void)tick { [self refreshWebUI]; }
+
+/* ---- Machine ------------------------------------------------------------- */
+
+- (void)refreshRoms
+{
+    int found[16];
+    const int count = h89session_monitors(_session, found, 15);
+    NSInteger selected = -1;
+    [_monitorList removeAllItems];
+    _monitors = [NSMutableArray array];
+    for (int i = 0; i < count; i++) {
+        const h89_rom_info *rom = h89_rom_at(found[i]);
+        [_monitorList.menu addItemWithTitle:rom ? str(rom->desc) : @"?" action:nil keyEquivalent:@""];
+        [_monitors addObject:@(found[i])];
+        if (rom && strcmp(rom->file, _cfg.monitor) == 0) selected = i;
+    }
+    if (selected < 0 && _cfg.monitor[0]) {
+        const int place = h89_rom_find_file(_cfg.monitor);
+        const h89_rom_info *rom = place >= 0 ? h89_rom_at(place) : NULL;
+        [_monitorList.menu addItemWithTitle:[str(rom ? rom->name : _cfg.monitor)
+                                                stringByAppendingString:@" (not imported)"]
+                                     action:nil keyEquivalent:@""];
+        [_monitors addObject:@(place)];
+        selected = (NSInteger)_monitors.count - 1;
+    }
+    [_monitorList selectItemAtIndex:selected];
+
+    char what[512] = "";
+    [FujiSettingsForm setNote:_romNote text:h89session_missing_roms(_session, what, sizeof what) > 0
+        ? [@"Still needed: " stringByAppendingString:str(what)]
+        : @"Everything this machine needs is imported."];
+}
+
+- (void)setMonitor:(int)item
+{
+    const int place = item < (int)_monitors.count ? _monitors[(NSUInteger)item].intValue : -1;
+    if (place >= 0) snprintf(_cfg.monitor, sizeof _cfg.monitor, "%s", h89_rom_at(place)->file);
+}
+
+- (void)buildMachine:(FujiSettingsForm *)form
+{
+    static const int speeds[] = { 0, 2, 3, 4, 6, 8, 10, 16, 20, 40 };
+    __weak H89SettingsWindow *weakSelf = self;
+    [self choice:@"Model" names:FujiSettingsNames(h89_model_name) field:&_cfg.model values:NULL into:form];
+    [self choice:@"Memory" names:FujiSettingsNames(h89_memory_name) field:&_cfg.memory values:NULL into:form];
+    [self choice:@"Memory slot P503" names:FujiSettingsNames(h89_p503_name) field:&_cfg.p503 values:NULL into:form];
+    [self choice:@"Speed-up" names:@[ @"None (2.048 MHz)", @"2x", @"3x", @"4x", @"6x", @"8x", @"10x",
+                                      @"16x", @"20x", @"40x" ]
+           field:&_cfg.speedup values:speeds into:form];
+    [form beginGroup];
+    _monitorList = FujiSettingsPopUp(@[], 0, self, @selector(rowChanged:));
+    [self bind:_monitorList take:^(int item) { [weakSelf setMonitor:item]; }];
+    [form addLabel:@"Monitor ROM" control:_monitorList];
+    [form addButtons:@[ [NSButton buttonWithTitle:@"Import ROMs\u2026" target:self
+                                           action:@selector(importRoms:)] ]];
+    [form addNote:@"From MAME's h89.zip and heath_tlb.zip, or loose ROM images."];
+    _romNote = [form addNote:@""];
+}
+
+- (void)importRoms:(id)sender
+{
+    (void)sender;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.allowsMultipleSelection = YES;
+    panel.message = @"MAME's h89.zip and heath_tlb.zip, or loose ROM images";
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
+        if (response != NSModalResponseOK) return;
+        NSMutableArray<NSString *> *log = [NSMutableArray array];
+        int total = 0;
+        for (NSURL *url in panel.URLs) {
+            char text[1024] = "";
+            const int count = h89session_import_roms(self->_session, url.fileSystemRepresentation,
+                                                     text, sizeof text);
+            if (count > 0) total += count;
+            [log addObject:str(text)];
+        }
+        [self refreshRoms];
+        [self changed];
+        /* once the panel's sheet is gone */
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self say:total > 0 ? @"ROMs Imported" : @"Nothing Imported"
+                 text:[log componentsJoinedByString:@"\n\n"] warn:total <= 0];
+        });
+    }];
+}
+
+- (void)say:(NSString *)title text:(NSString *)text warn:(BOOL)warn
+{
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = title;
+    alert.informativeText = text;
+    alert.alertStyle = warn ? NSAlertStyleWarning : NSAlertStyleInformational;
+    [alert beginSheetModalForWindow:self.window completionHandler:nil];
+}
+
+/* ---- Slots & Drives ------------------------------------------------------ */
+
+- (void)buildSlots:(FujiSettingsForm *)form
+{
+    static const int ports[] = { 0x78, 0x7c }, interrupts[] = { 0, 3, 4, 5 };
+    NSArray<NSString *> *floppies = FujiSettingsNames(h89_fdd_name);
+    for (int i = 0; i < H89_SLOTS; i++)
+        [self choice:[NSString stringWithFormat:@"Slot P%d", 504 + i] names:FujiSettingsNames(h89_card_name)
+               field:&_cfg.slot[i] values:NULL into:form];
+    [form addNote:@"A card's drives are listed when it is in a slot."];
+
+    NSMutableArray<NSGridRow *> *rows = [NSMutableArray array];
+    _cardRows[@(H89_CARD_H17)] = rows;
+    [rows addObject:[form addHeading:@"H-88-1 drives"]];
+    for (int i = 0; i < H89_H17_DRIVES; i++)
+        [rows addObject:[self choice:[NSString stringWithFormat:@"Drive %d", i + 1]
+                               names:FujiSettingsNames(h89_h17_drive_name) field:&_cfg.h17_drive[i]
+                              values:NULL into:form]];
+
+    _cardRows[@(H89_CARD_H37)] = rows = [NSMutableArray array];
+    [rows addObject:[form addHeading:@"Z-89-37 drives"]];
+    for (int i = 0; i < H89_H37_DRIVES; i++)
+        [rows addObject:[self choice:[NSString stringWithFormat:@"Drive %d", i + 1] names:floppies
+                               field:&_cfg.h37_drive[i] values:NULL into:form]];
+
+    _cardRows[@(H89_CARD_MMS77316)] = rows = [NSMutableArray array];
+    [rows addObject:[form addHeading:@"MMS 77316 drives"]];
+    for (int i = 0; i < H89_MMS316_DRIVES; i++)
+        [rows addObject:[self choice:[NSString stringWithFormat:@"Unit %d (%@)", i + 1, i < 4 ? @"8\"" : @"5\""]
+                               names:floppies field:&_cfg.mms316_drive[i] values:NULL into:form]];
+
+    _cardRows[@(H89_CARD_MMS77320)] = rows = [NSMutableArray array];
+    [rows addObject:[form addHeading:@"MMS 77320 SASI"]];
+    [rows addObject:[self choice:@"Port" names:@[ @"170Q (0x78, JP1A)", @"174Q (0x7C, JP1B)" ]
+                           field:&_cfg.mms320_port values:ports into:form]];
+    [rows addObject:[self choice:@"Interrupt" names:@[ @"None", @"INT 3 (JP2A)", @"INT 4 (JP2B)", @"INT 5 (JP2C)" ]
+                           field:&_cfg.mms320_intr values:interrupts into:form]];
+    for (int i = 0; i < H89_MMS320_DRIVES; i++)
+        [rows addObject:[self choice:[NSString stringWithFormat:@"Unit %d", i]
+                               names:FujiSettingsNames(h89_sasi_name) field:&_cfg.mms320_drive[i]
+                              values:NULL into:form]];
+}
+
+/* ---- Switches ------------------------------------------------------------ */
+
+- (void)buildSwitches:(FujiSettingsForm *)form
+{
+    static const struct { const char *name; uint8_t mask; } line[] = {
+        { "Parity", 0x10 }, { "Even parity", 0x20 }, { "Stick parity", 0x40 }, { "Full duplex", 0x80 },
+    }, terminal[] = {
+        { "Block cursor", 0x01 }, { "No key click", 0x02 }, { "Wrap at the end of a line", 0x04 },
+        { "Line feed on carriage return", 0x08 }, { "Carriage return on line feed", 0x10 },
+        { "ANSI mode at power-up", 0x20 }, { "Keypad shifted", 0x40 }, { "50 Hz refresh", 0x80 },
+    };
+    __weak H89SettingsWindow *weakSelf = self;
+    int *automatic = &_cfg.sw501_auto;
+    uint8_t *sw401 = &_cfg.sw401;
+
+    [form addHeading:@"SW501 (CPU board)"];
+    [self box:@"Set the device switches from the slots" on:_cfg.sw501_auto != 0
+         take:^(int value) { *automatic = value; } into:form];
+    [form addNote:@"The monitor reads SW501 at power-up."];
+    _switches = [NSMutableArray array];
+    _switchRows = [NSMutableArray array];
+    for (int i = 0; i < SW501_FIELDS; i++) {
+        NSPopUpButton *popup = FujiSettingsPopUp(@[], 0, self, @selector(rowChanged:));
+        [self bind:popup take:^(int option) { [weakSelf setSwitch:i option:option]; }];
+        [_switches addObject:popup];
+        [_switchRows addObject:[form addLabel:@"" control:popup]];
+    }
+
+    [form addHeading:@"SW401 (H19: the line)"];
+    const int code = _cfg.sw401 & 0x0f;
+    NSPopUpButton *baud = FujiSettingsPopUp(@[ @"110", @"150", @"300", @"600", @"1200", @"1800", @"2000",
+        @"2400", @"3600", @"4800", @"7200", @"9600", @"19200" ],
+        code >= 1 && code <= 13 ? code - 1 : 11, self, @selector(rowChanged:));
+    [self bind:baud take:^(int item) { *sw401 = (uint8_t)((*sw401 & 0xf0) | (item + 1)); }];
+    [form addLabel:@"Baud rate" control:baud];
+    for (size_t i = 0; i < sizeof line / sizeof line[0]; i++)
+        [self bit:str(line[i].name) byte:sw401 mask:line[i].mask into:form];
+
+    [form addHeading:@"SW402 (H19: the terminal)"];
+    for (size_t i = 0; i < sizeof terminal / sizeof terminal[0]; i++)
+        [self bit:str(terminal[i].name) byte:&_cfg.sw402 mask:terminal[i].mask into:form];
+}
+
+/* ---- CP/NET -------------------------------------------------------------- */
+
+- (void)buildCpnet:(FujiSettingsForm *)form
+{
+    int *enabled = &_cfg.cpnet_enabled;
+    [self box:@"CP/NET device" on:_cfg.cpnet_enabled != 0 take:^(int value) { *enabled = value; } into:form];
+    [form addNote:@"A folder of this Mac's served to CP/NET as its drives: a, b, \u2026 are folders inside it."];
+    [form beginGroup];
+    [self number:@"Port" field:&_cfg.cpnet_port max:0xfe into:form];
+    [self number:@"Client ID" field:&_cfg.cpnet_clientid max:0xfe into:form];
+    _folder = [form addFile:@"Host folder" buttons:@[
+        [NSButton buttonWithTitle:@"Choose\u2026" target:self action:@selector(chooseFolder:)] ]];
+    [self refreshFolder];
+}
+
+- (void)refreshFolder
+{
+    _folder.stringValue = _cfg.cpnet_root[0] ? str(_cfg.cpnet_root) : @"(the default)";
+    _folder.toolTip = _folder.stringValue;
+}
+
+- (void)chooseFolder:(id)sender
+{
+    (void)sender;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = NO;
+    panel.canChooseDirectories = YES;
+    panel.canCreateDirectories = YES;
+    panel.message = @"The CP/NET Host Folder";
+    panel.prompt = @"Choose";
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse response) {
+        if (response != NSModalResponseOK || !panel.URL) return;
+        snprintf(self->_cfg.cpnet_root, sizeof self->_cfg.cpnet_root, "%s",
+                 panel.URL.fileSystemRepresentation);
+        [self refreshFolder];
+        [self changed];
+    }];
+}
+
+/* ---- Display & Sound ----------------------------------------------------- */
+
+- (void)volumeChanged:(NSSlider *)sender { h89session_set_volume(_session, sender.intValue); }
+
+- (void)buildDisplay:(FujiSettingsForm *)form
+{
+    [form addHeading:@"Display"];
+    [self viewChoice:@"Phosphor" names:@[ @"White (P4)", @"Green (P1)", @"Amber (P3)" ] key:"view.phosphor" into:form];
+    [self viewChoice:@"Aspect ratio" names:@[ @"The tube's 4:3", @"Square pixels" ] key:"view.aspect" into:form];
+    [self setting:@"Scanlines" key:"view.scanlines" fallback:0 view:YES host:NO into:form];
+    [self setting:@"Blinking cursor" key:"view.cursor_blink" fallback:1 view:YES host:NO into:form];
+    [self setting:@"Smooth scaling" key:"view.smooth" fallback:1 view:YES host:NO into:form];
+    [form addHeading:@"Sound"];
+    [form addLabel:@"Volume" control:FujiSettingsSlider(h89session_get_int(_session, "sound.volume", 70),
+                                                        self, @selector(volumeChanged:))];
+    [self setting:@"Bell" key:"sound.bell" fallback:1 view:NO host:NO into:form];
+    [self setting:@"Key click" key:"sound.click" fallback:1 view:NO host:NO into:form];
+    [form addNote:@"Unless SW402 or ESC x2 turns it off."];
+    [self setting:@"Visual bell" key:"sound.visual_bell" fallback:0 view:NO host:NO into:form];
+    [form addNote:@"Flashes the screen. All of these apply at once."];
+    [form beginGroup];
+    [self setting:@"Enable audio" key:"enable_audio" fallback:1 view:NO host:YES into:form];
+    [form addNote:@"Restarts the session when this window closes."];
+}
+
+/* ---- FujiNet ------------------------------------------------------------- */
+
+- (void)buildFujiNet:(FujiSettingsForm *)form
+{
+    __weak H89SettingsWindow *weakSelf = self;
+    const BOOL external = h89session_get_int(_session, "fujinet_external", 0) != 0;
+    [self setting:@"Enable FujiNet" key:"enable_fujinet" fallback:1 view:NO host:YES into:form];
+    [form beginGroup];
+    _address = FujiSettingsField(str(h89session_get_str(_session, "fujinet_external_addr", "")),
+                                 @"127.0.0.1:11512", nil, NULL);
+    _address.enabled = external;
+    NSTextField *address = _address;
+    [self box:@"Use external FujiNet" on:external take:^(int value) {
+        [weakSelf store:"fujinet_external" value:value fallback:0 view:NO host:YES];
+        address.enabled = value != 0;
+    } into:form];
+    [form addNote:@"Skips the built-in FujiNet and uses another one."];
+    [form addLabel:@"Address:port" control:_address];
+    [form addNote:@"Where the other FujiNet listens: its [BOIP] port."];
+    [form beginGroup];
+    [form addNote:@"These restart the session when this window closes."];
+    [form beginGroup];
+    [form addLabel:@"Web UI" control:[NSButton buttonWithTitle:@"Open" target:self
+                                                        action:@selector(openWebUI:)]];
+    _webNote = [form addNote:@""];
+    [form beginGroup];
+    _delay = [self number:@"Handshake delay" field:&_cfg.fujinet_ack_delay max:100000 into:form];
+    _delayStepper = (NSStepper *)_rows.lastObject.second;
+    [form addNote:@"The card's, in cycles: how long the ESP32 takes to acknowledge a byte."];
+}
+
+- (void)refreshWebUI
+{
+    if (!_webNote) return;
+    [FujiSettingsForm setNote:_webNote text:
+        h89session_fujinet_external(_session) ? @"The FujiNet is external."
+        : h89session_fujinet_running(_session) ? str(h89session_fujinet_webui_url(_session))
+        : @"The FujiNet is not running."];
+}
+
+- (void)openWebUI:(id)sender
+{
+    (void)sender;
+    if (!h89session_fujinet_running(_session)) return;
+    NSURL *url = [NSURL URLWithString:str(h89session_fujinet_webui_url(_session))];
+    if (url) [NSWorkspace.sharedWorkspace openURL:url];
+}
+
+/* ---- the panes and what is under them ------------------------------------ */
+
+- (NSView *)buildPane:(NSString *)name
+{
+    if ([name isEqual:kPages[0][0]]) {          /* the window opens: from the session again */
+        h89session_get_config(_session, &_cfg);
+        _orig = _cfg;
+        _outcome = H89SettingsNothing;
+        _hostChanged = NO;
+        _rows = [NSMutableArray array];
+        _cardRows = [NSMutableDictionary dictionary];
+    }
+    FujiSettingsForm *form = [[FujiSettingsForm alloc] initWithHelpButton:H89HelpButton(nil)];
+    if ([name isEqual:@"Machine"]) [self buildMachine:form];
+    else if ([name isEqual:@"Slots & Drives"]) [self buildSlots:form];
+    else if ([name isEqual:@"Switches"]) [self buildSwitches:form];
+    else if ([name isEqual:@"CP/NET"]) [self buildCpnet:form];
+    else if ([name isEqual:@"Display & Sound"]) [self buildDisplay:form];
+    else [self buildFujiNet:form];
+    return form;
+}
+
+- (NSView *)buildFooter
+{
+    _status = [NSTextField wrappingLabelWithString:@""];
+    _status.selectable = NO;
+    _status.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    _status.preferredMaxLayoutWidth = FOOTER_W - 40.0;
+    NSButton *cancel = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(cancelPressed:)];
+    cancel.keyEquivalent = @"\033";
+    _ok = [NSButton buttonWithTitle:@"OK" target:self action:@selector(okPressed:)];
+    _ok.keyEquivalent = @"\r";
+    NSBox *rule = [[NSBox alloc] initWithFrame:NSZeroRect];
+    rule.boxType = NSBoxSeparator;
+
+    NSView *footer = [[NSView alloc] initWithFrame:NSZeroRect];
+    for (NSView *view in @[ rule, _status, cancel, _ok ]) {
+        view.translatesAutoresizingMaskIntoConstraints = NO;
+        [footer addSubview:view];
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [rule.topAnchor constraintEqualToAnchor:footer.topAnchor],
+        [rule.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor],
+        [rule.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor],
+        [_status.topAnchor constraintEqualToAnchor:rule.bottomAnchor constant:12.0],
+        [_status.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:20.0],
+        [_status.widthAnchor constraintEqualToConstant:FOOTER_W - 40.0],
+        [_ok.topAnchor constraintEqualToAnchor:_status.bottomAnchor constant:12.0],
+        [_ok.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-20.0],
+        [_ok.bottomAnchor constraintEqualToAnchor:footer.bottomAnchor constant:-20.0],
+        [_ok.widthAnchor constraintEqualToAnchor:cancel.widthAnchor],
+        [cancel.trailingAnchor constraintEqualToAnchor:_ok.leadingAnchor constant:-8.0],
+        [cancel.firstBaselineAnchor constraintEqualToAnchor:_ok.firstBaselineAnchor],
+    ]];
+    return footer;
+}
+
+/* ---- closing ------------------------------------------------------------- */
+
+- (void)cancelPressed:(id)sender
+{
+    (void)sender;
+    [self.window close];
+}
+
+- (void)okPressed:(id)sender
+{
+    (void)sender;
+    [self.window makeFirstResponder:nil];       /* commit a field edit */
+    char why[256] = "", host[64];
+    int port;
+    if (!h89_config_validate(&_cfg, why, sizeof why)) {
+        [self say:@"This Machine Cannot Be Built" text:str(why) warn:YES];
+        return;
+    }
+    NSString *address = trimmed(_address);
+    if (_address.enabled && h89session_parse_hostport(address.UTF8String, host, sizeof host, &port) != 0) {
+        [self say:@"That is not an address:port" text:@"Example: 127.0.0.1:11512" warn:YES];
+        return;
+    }
+    if (![address isEqual:str(h89session_get_str(_session, "fujinet_external_addr", ""))]) {
+        h89session_set_str(_session, "fujinet_external_addr", address.UTF8String);
+        _hostChanged = YES;
+    }
+    if (memcmp(&_cfg, &_orig, sizeof _cfg) != 0) [self commit];
+    [self.window close];
+}
+
+/* The new configuration goes to the session, which may want a power cycle. */
+- (void)commit
+{
+    const BOOL running = h89session_is_running(_session) != 0;
+    const BOOL needs = running && h89session_config_needs_power_cycle(_session, &_cfg);
+    h89session_set_config(_session, &_cfg);
+    if (!running) {
+        _outcome = H89SettingsPowerCycle;       /* the app starts it */
+    } else if (needs) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Power Cycle the H89?";
+        alert.informativeText = @"The new configuration takes effect when the H89 is switched off and on. "
+                                @"The disks are written back first, and go back in their drives.";
+        [alert addButtonWithTitle:@"Power Cycle"];
+        [alert addButtonWithTitle:@"Not Now"];
+        if ([alert runModal] == NSAlertFirstButtonReturn) _outcome = H89SettingsPowerCycle;
+    }
+}
+
+/* OK, Cancel or the close button. */
+- (void)closed
+{
+    h89session_settings_flush(_session);
+    /* a restart builds the new configuration too */
+    const H89SettingsOutcome outcome = _hostChanged ? H89SettingsRestart : _outcome;
+    _hostChanged = NO;
+    _outcome = H89SettingsNothing;
+    if (_done) _done(outcome);
+}
 @end

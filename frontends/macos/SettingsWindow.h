@@ -1,13 +1,16 @@
 /*
- * Settings (Cmd+,), AppKit: the machine's configuration and the app's
- * preferences in six tabs.
+ * H89SettingsWindow -- the Settings window: Machine, Slots & Drives, Switches,
+ * CP/NET, Display & Sound and FujiNet. A toolbar picks the pane, and the window
+ * is as tall as it. OK and Cancel are under every pane: the machine's
+ * configuration is edited as a whole and applied by a power cycle.
+ * SettingsWindow.m says when the rest applies.
  *
  * Copyright (C) 2026 Thomas Cherryhomes
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #pragma once
 
-#import <Cocoa/Cocoa.h>
+#import "settings/SettingsShell.h"
 
 #include "h89session.h"
 
@@ -21,11 +24,11 @@ typedef NS_ENUM(NSInteger, H89SettingsOutcome) {
     H89SettingsRestart,         /* FujiNet or audio switched: restart the session */
 };
 
-@interface H89SettingsWindow : NSWindowController <NSWindowDelegate, NSTabViewDelegate>
+@interface H89SettingsWindow : FujiSettingsShell
 /* done runs on the main thread when the window closes. */
 - (instancetype)initWithSession:(h89session *)session
                            done:(void (^)(H89SettingsOutcome outcome))done;
 /* page: "machine", "slots", "switches", "cpnet", "display", "fujinet", or
- * nil for the first. */
+ * nil for the one last shown. */
 - (void)showOnPage:(NSString *)page;
 @end
